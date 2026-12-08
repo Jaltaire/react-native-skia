@@ -55,6 +55,9 @@ static bool appIsBackgrounded() {
   bool _highBitDepth;
   // Whether the window can show a frame (see appIsBackgrounded). Main thread.
   bool _canPresent;
+  // Whether a layout of the surface outside a window is queued (see
+  // layoutSurfaceOutsideWindow). Main thread.
+  bool _outsideWindowLayoutQueued;
 #if !TARGET_OS_OSX
   CADisplayLink *_displayLink;
 #else
@@ -68,6 +71,7 @@ static bool appIsBackgrounded() {
     _nativeId = 0;
     _highBitDepth = false;
     _canPresent = !appIsBackgrounded();
+    _outsideWindowLayoutQueued = false;
 #if TARGET_OS_OSX
     _presentAgainScheduled = false;
 #endif
@@ -135,6 +139,7 @@ static bool appIsBackgrounded() {
     _manager->setSkiaView(_nativeId, _view);
   }
   _view->setFrameScheduler([weakSelf]() { [weakSelf scheduleFrame]; });
+  [self layoutSurfaceOutsideWindow];
 }
 
 - (void)removeFromSuperview {
@@ -262,14 +267,58 @@ static bool appIsBackgrounded() {
 
 - (void)layoutSubviews {
   [super layoutSubviews];
-  if (_surface != nullptr) {
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    _layer.frame =
-        CGRectMake(0, 0, self.bounds.size.width, self.bounds.size.height);
-    [self attachSurface];
-    [CATransaction commit];
+  [self layoutSurface];
+}
+
+- (void)updateLayoutMetrics:(const LayoutMetrics &)layoutMetrics
+           oldLayoutMetrics:(const LayoutMetrics &)oldLayoutMetrics {
+  [super updateLayoutMetrics:layoutMetrics oldLayoutMetrics:oldLayoutMetrics];
+  [self layoutSurfaceOutsideWindow];
+}
+
+// Fabric lays out the views it mounts whether or not they are in a window,
+// but the platform only runs its layout pass in one. A canvas held outside a
+// window, such as one on a screen beneath another, would get no surface, and
+// so could neither draw nor resolve whenFrameReady, until it entered one. Its
+// surface is laid out on the next turn of the main loop instead, unless the
+// canvas is in a window by then: a mount builds its tree before inserting it,
+// and the layout pass attaches the surface of a canvas that enters a window.
+- (void)layoutSurfaceOutsideWindow {
+  if (self.window != nil || _surface == nullptr || _outsideWindowLayoutQueued) {
+    return;
   }
+  _outsideWindowLayoutQueued = true;
+  __weak SkiaView *weakSelf = self;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    SkiaView *strongSelf = weakSelf;
+    if (strongSelf == nil) {
+      return;
+    }
+    strongSelf->_outsideWindowLayoutQueued = false;
+    if (strongSelf.window == nil) {
+      [strongSelf layoutSurface];
+    }
+  });
+}
+
+// Fits the layer to the view and attaches the surface at that size. A surface
+// already attached at that size is kept: a canvas laid out outside a window
+// gets a layout pass again when it enters one, and attaching its surface anew
+// would only reconfigure it.
+- (void)layoutSurface {
+  if (_surface == nullptr) {
+    return;
+  }
+  CGRect frame =
+      CGRectMake(0, 0, self.bounds.size.width, self.bounds.size.height);
+  if (_surface->isAttached() && CGRectEqualToRect(_layer.frame, frame)) {
+    return;
+  }
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  _layer.frame = frame;
+  [self attachSurface];
+  [CATransaction commit];
 }
 
 // Configures the layer as the Dawn surface of the view at its current size:
